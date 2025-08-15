@@ -19,33 +19,35 @@ export interface ChessMove {
   promotion?: PieceType;
   castling?: 'kingside' | 'queenside';
   enPassant?: boolean;
+  moveNumber: number;
+  notation: string;
 }
 
-export type GameStatus = 'active' | 'check' | 'checkmate' | 'stalemate' | 'draw';
+export interface GameState {
+  board: (ChessPiece | null)[][];
+  currentPlayer: PieceColor;
+  moveHistory: ChessMove[];
+  gameStatus: 'active' | 'check' | 'checkmate' | 'stalemate' | 'draw';
+  winner?: PieceColor;
+  lastMove?: ChessMove;
+}
 
 export class ChessEngine {
   private board: (ChessPiece | null)[][] = [];
   private currentPlayer: PieceColor = 'white';
   private moveHistory: ChessMove[] = [];
+  private gameStatus: 'active' | 'check' | 'checkmate' | 'stalemate' | 'draw' = 'active';
   private kingPositions: { white: ChessPosition; black: ChessPosition } = {
     white: { row: 7, col: 4 },
     black: { row: 0, col: 4 }
   };
-  private hasCastled: { white: boolean; black: boolean } = {
-    white: false,
-    black: false
+  private castlingRights = {
+    white: { kingside: true, queenside: true },
+    black: { kingside: true, queenside: true }
   };
-  private hasKingMoved: { white: boolean; black: boolean } = {
-    white: false,
-    black: false
-  };
-  private hasRookMoved: { 
-    white: { kingside: boolean; queenside: boolean };
-    black: { kingside: boolean; queenside: boolean };
-  } = {
-    white: { kingside: false, queenside: false },
-    black: { kingside: false, queenside: false }
-  };
+  private enPassantTarget: ChessPosition | null = null;
+  private halfmoveClock = 0;
+  private fullmoveNumber = 1;
 
   constructor() {
     this.initializeBoard();
@@ -72,15 +74,66 @@ export class ChessEngine {
     // Reset game state
     this.currentPlayer = 'white';
     this.moveHistory = [];
+    this.gameStatus = 'active';
     this.kingPositions = {
       white: { row: 7, col: 4 },
       black: { row: 0, col: 4 }
     };
-    this.hasCastled = { white: false, black: false };
-    this.hasKingMoved = { white: false, black: false };
-    this.hasRookMoved = {
-      white: { kingside: false, queenside: false },
-      black: { kingside: false, queenside: false }
+    this.castlingRights = {
+      white: { kingside: true, queenside: true },
+      black: { kingside: true, queenside: true }
+    };
+    this.enPassantTarget = null;
+    this.halfmoveClock = 0;
+    this.fullmoveNumber = 1;
+  }
+
+  // Load game state from FEN notation or game data
+  loadGameState(gameState: Partial<GameState>): void {
+    if (gameState.board) this.board = gameState.board;
+    if (gameState.currentPlayer) this.currentPlayer = gameState.currentPlayer;
+    if (gameState.moveHistory) this.moveHistory = gameState.moveHistory;
+    if (gameState.gameStatus) this.gameStatus = gameState.gameStatus;
+    
+    // Update king positions
+    this.updateKingPositions();
+  }
+
+  private updateKingPositions(): void {
+    for (let row = 0; row < 8; row++) {
+      for (let col = 0; col < 8; col++) {
+        const piece = this.board[row][col];
+        if (piece?.type === 'king') {
+          this.kingPositions[piece.color] = { row, col };
+        }
+      }
+    }
+  }
+
+  // Export current game state
+  getGameState(): GameState {
+    return {
+      board: this.getBoard(),
+      currentPlayer: this.currentPlayer,
+      moveHistory: [...this.moveHistory],
+      gameStatus: this.gameStatus,
+      winner: this.gameStatus === 'checkmate' ? (this.currentPlayer === 'white' ? 'black' : 'white') : undefined,
+      lastMove: this.moveHistory[this.moveHistory.length - 1]
+    };
+  }
+
+  // Convert position to algebraic notation (e.g., e4, Nf3)
+  positionToAlgebraic(position: ChessPosition): string {
+    const files = 'abcdefgh';
+    return files[position.col] + (8 - position.row);
+  }
+
+  // Convert algebraic notation to position
+  algebraicToPosition(algebraic: string): ChessPosition {
+    const files = 'abcdefgh';
+    return {
+      col: files.indexOf(algebraic[0]),
+      row: 8 - parseInt(algebraic[1])
     };
   }
 
@@ -104,7 +157,7 @@ export class ChessEngine {
 
   getValidMoves(position: ChessPosition): ChessPosition[] {
     const piece = this.getPiece(position);
-    if (!piece) {
+    if (!piece || piece.color !== this.currentPlayer) {
       return [];
     }
 
@@ -125,21 +178,19 @@ export class ChessEngine {
   }
 
   private wouldBeInCheck(from: ChessPosition, to: ChessPosition, color: PieceColor): boolean {
-    // Create temporary move
+    // Make temporary move
     const originalPiece = this.getPiece(to);
     const movingPiece = this.getPiece(from);
     
-    // Make temporary move
     this.setPiece(to, movingPiece);
     this.setPiece(from, null);
     
-    // Update king position temporarily if king is moving
-    let originalKingPos = { ...this.kingPositions[color] };
+    // Update king position if king moved
+    let originalKingPos = this.kingPositions[color];
     if (movingPiece?.type === 'king') {
       this.kingPositions[color] = to;
     }
     
-    // Check if king would be in check
     const inCheck = this.isInCheck(color);
     
     // Restore original position
@@ -151,17 +202,16 @@ export class ChessEngine {
   }
 
   private isInCheck(color: PieceColor): boolean {
-    const kingPosition = this.kingPositions[color];
-    const opponentColor = color === 'white' ? 'black' : 'white';
+    const kingPos = this.kingPositions[color];
+    const oppositeColor = color === 'white' ? 'black' : 'white';
     
     // Check if any opponent piece can attack the king
     for (let row = 0; row < 8; row++) {
       for (let col = 0; col < 8; col++) {
         const piece = this.board[row][col];
-        if (piece && piece.color === opponentColor) {
-          const attackingMoves = this.getRawMoves({ row, col }, piece);
-          if (attackingMoves.some(move => 
-            move.row === kingPosition.row && move.col === kingPosition.col)) {
+        if (piece && piece.color === oppositeColor) {
+          const attacks = this.getAttackingSquares({ row, col }, piece);
+          if (attacks.some(pos => pos.row === kingPos.row && pos.col === kingPos.col)) {
             return true;
           }
         }
@@ -170,17 +220,32 @@ export class ChessEngine {
     return false;
   }
 
-  private getRawMoves(position: ChessPosition, piece: ChessPiece): ChessPosition[] {
-    // Get moves without checking for own king safety
+  private getAttackingSquares(position: ChessPosition, piece: ChessPiece): ChessPosition[] {
+    // Similar to getValidMoves but doesn't filter for check (to avoid infinite recursion)
     switch (piece.type) {
       case 'pawn': return this.getPawnAttacks(position, piece.color);
       case 'rook': return this.getRookMoves(position, piece.color);
       case 'knight': return this.getKnightMoves(position, piece.color);
       case 'bishop': return this.getBishopMoves(position, piece.color);
       case 'queen': return this.getQueenMoves(position, piece.color);
-      case 'king': return this.getKingRawMoves(position, piece.color);
+      case 'king': return this.getKingMoves(position, piece.color);
       default: return [];
     }
+  }
+
+  private getPawnAttacks(position: ChessPosition, color: PieceColor): ChessPosition[] {
+    const attacks: ChessPosition[] = [];
+    const direction = color === 'white' ? -1 : 1;
+
+    // Diagonal attacks
+    for (const colOffset of [-1, 1]) {
+      const attackPos = { row: position.row + direction, col: position.col + colOffset };
+      if (this.isValidPosition(attackPos)) {
+        attacks.push(attackPos);
+      }
+    }
+
+    return attacks;
   }
 
   private getPawnMoves(position: ChessPosition, color: PieceColor): ChessPosition[] {
@@ -210,25 +275,16 @@ export class ChessEngine {
         if (targetPiece && targetPiece.color !== color) {
           moves.push(capturePos);
         }
+        // En passant
+        else if (this.enPassantTarget && 
+                 capturePos.row === this.enPassantTarget.row && 
+                 capturePos.col === this.enPassantTarget.col) {
+          moves.push(capturePos);
+        }
       }
     }
 
     return moves;
-  }
-
-  private getPawnAttacks(position: ChessPosition, color: PieceColor): ChessPosition[] {
-    const attacks: ChessPosition[] = [];
-    const direction = color === 'white' ? -1 : 1;
-
-    // Diagonal attacks only
-    for (const colOffset of [-1, 1]) {
-      const attackPos = { row: position.row + direction, col: position.col + colOffset };
-      if (this.isValidPosition(attackPos)) {
-        attacks.push(attackPos);
-      }
-    }
-
-    return attacks;
   }
 
   private getRookMoves(position: ChessPosition, color: PieceColor): ChessPosition[] {
@@ -304,34 +360,6 @@ export class ChessEngine {
   }
 
   private getKingMoves(position: ChessPosition, color: PieceColor): ChessPosition[] {
-    const moves = this.getKingRawMoves(position, color);
-    
-    // Add castling moves
-    if (!this.hasKingMoved[color] && !this.isInCheck(color)) {
-      // Kingside castling
-      if (!this.hasRookMoved[color].kingside) {
-        const kingSideEmpty = this.getPiece({ row: position.row, col: 5 }) === null &&
-                              this.getPiece({ row: position.row, col: 6 }) === null;
-        if (kingSideEmpty) {
-          moves.push({ row: position.row, col: 6 });
-        }
-      }
-      
-      // Queenside castling
-      if (!this.hasRookMoved[color].queenside) {
-        const queenSideEmpty = this.getPiece({ row: position.row, col: 1 }) === null &&
-                               this.getPiece({ row: position.row, col: 2 }) === null &&
-                               this.getPiece({ row: position.row, col: 3 }) === null;
-        if (queenSideEmpty) {
-          moves.push({ row: position.row, col: 2 });
-        }
-      }
-    }
-    
-    return moves;
-  }
-
-  private getKingRawMoves(position: ChessPosition, color: PieceColor): ChessPosition[] {
     const moves: ChessPosition[] = [];
     const directions = [
       [-1, -1], [-1, 0], [-1, 1],
@@ -349,7 +377,42 @@ export class ChessEngine {
       }
     }
 
+    // Castling moves (simplified - add proper castling logic)
+    if (!this.isInCheck(color)) {
+      // Add castling moves if conditions are met
+      if (this.canCastle(color, 'kingside')) {
+        moves.push({ row: position.row, col: position.col + 2 });
+      }
+      if (this.canCastle(color, 'queenside')) {
+        moves.push({ row: position.row, col: position.col - 2 });
+      }
+    }
+
     return moves;
+  }
+
+  private canCastle(color: PieceColor, side: 'kingside' | 'queenside'): boolean {
+    if (!this.castlingRights[color][side]) return false;
+    
+    const row = color === 'white' ? 7 : 0;
+    const kingCol = 4;
+    const rookCol = side === 'kingside' ? 7 : 0;
+    
+    // Check if pieces are in position
+    const king = this.getPiece({ row, col: kingCol });
+    const rook = this.getPiece({ row, col: rookCol });
+    
+    if (!king || king.type !== 'king' || !rook || rook.type !== 'rook') return false;
+    
+    // Check if squares between king and rook are empty
+    const start = Math.min(kingCol, rookCol) + 1;
+    const end = Math.max(kingCol, rookCol);
+    
+    for (let col = start; col < end; col++) {
+      if (this.getPiece({ row, col })) return false;
+    }
+    
+    return true;
   }
 
   makeMove(from: ChessPosition, to: ChessPosition): boolean {
@@ -367,46 +430,68 @@ export class ChessEngine {
 
     const capturedPiece = this.getPiece(to);
     
-    // Handle castling
+    // Handle special moves
+    let isEnPassant = false;
+    let isCastling = false;
+    
+    // En passant
+    if (piece.type === 'pawn' && this.enPassantTarget && 
+        to.row === this.enPassantTarget.row && to.col === this.enPassantTarget.col) {
+      isEnPassant = true;
+      // Remove the captured pawn
+      const capturedPawnRow = piece.color === 'white' ? to.row + 1 : to.row - 1;
+      this.setPiece({ row: capturedPawnRow, col: to.col }, null);
+    }
+    
+    // Castling
     if (piece.type === 'king' && Math.abs(to.col - from.col) === 2) {
-      const isKingSide = to.col > from.col;
-      const rookFrom = { row: from.row, col: isKingSide ? 7 : 0 };
-      const rookTo = { row: from.row, col: isKingSide ? 5 : 3 };
-      
-      // Move rook
-      const rook = this.getPiece(rookFrom);
-      this.setPiece(rookTo, rook);
-      this.setPiece(rookFrom, null);
-      
-      this.hasCastled[piece.color] = true;
+      isCastling = true;
+      const rookFromCol = to.col > from.col ? 7 : 0;
+      const rookToCol = to.col > from.col ? 5 : 3;
+      const rook = this.getPiece({ row: from.row, col: rookFromCol });
+      this.setPiece({ row: from.row, col: rookToCol }, rook);
+      this.setPiece({ row: from.row, col: rookFromCol }, null);
     }
     
     // Make the move
     this.setPiece(to, piece);
     this.setPiece(from, null);
 
-    // Update king position
+    // Update castling rights
     if (piece.type === 'king') {
+      this.castlingRights[piece.color].kingside = false;
+      this.castlingRights[piece.color].queenside = false;
       this.kingPositions[piece.color] = to;
-      this.hasKingMoved[piece.color] = true;
-    }
-    
-    // Update rook movement tracking
-    if (piece.type === 'rook') {
-      if (from.col === 0) {
-        this.hasRookMoved[piece.color].queenside = true;
-      } else if (from.col === 7) {
-        this.hasRookMoved[piece.color].kingside = true;
-      }
+    } else if (piece.type === 'rook') {
+      if (from.col === 0) this.castlingRights[piece.color].queenside = false;
+      if (from.col === 7) this.castlingRights[piece.color].kingside = false;
     }
 
+    // Set en passant target
+    this.enPassantTarget = null;
+    if (piece.type === 'pawn' && Math.abs(to.row - from.row) === 2) {
+      this.enPassantTarget = { row: (from.row + to.row) / 2, col: from.col };
+    }
+
+    // Create move notation
+    const notation = this.getMoveNotation(from, to, piece, capturedPiece, isCastling);
+
     // Add to move history
-    this.moveHistory.push({
+    const move: ChessMove = {
       from,
       to,
       piece,
-      captured: capturedPiece || undefined
-    });
+      captured: capturedPiece || undefined,
+      enPassant: isEnPassant,
+      castling: isCastling ? (to.col > from.col ? 'kingside' : 'queenside') : undefined,
+      moveNumber: Math.ceil(this.moveHistory.length / 2) + 1,
+      notation
+    };
+
+    this.moveHistory.push(move);
+
+    // Update game status
+    this.updateGameStatus();
 
     // Switch players
     this.currentPlayer = this.currentPlayer === 'white' ? 'black' : 'white';
@@ -414,8 +499,63 @@ export class ChessEngine {
     return true;
   }
 
+  private getMoveNotation(from: ChessPosition, to: ChessPosition, piece: ChessPiece, captured?: ChessPiece, castling?: boolean): string {
+    if (castling) {
+      return to.col > from.col ? 'O-O' : 'O-O-O';
+    }
+
+    let notation = '';
+    
+    if (piece.type !== 'pawn') {
+      notation += piece.type.charAt(0).toUpperCase();
+    }
+    
+    notation += this.positionToAlgebraic(from);
+    
+    if (captured) {
+      notation += 'x';
+    }
+    
+    notation += this.positionToAlgebraic(to);
+    
+    return notation;
+  }
+
+  private updateGameStatus(): void {
+    const oppositeColor = this.currentPlayer === 'white' ? 'black' : 'white';
+    
+    if (this.isInCheck(oppositeColor)) {
+      if (this.hasNoValidMoves(oppositeColor)) {
+        this.gameStatus = 'checkmate';
+      } else {
+        this.gameStatus = 'check';
+      }
+    } else if (this.hasNoValidMoves(oppositeColor)) {
+      this.gameStatus = 'stalemate';
+    } else {
+      this.gameStatus = 'active';
+    }
+  }
+
+  private hasNoValidMoves(color: PieceColor): boolean {
+    for (let row = 0; row < 8; row++) {
+      for (let col = 0; col < 8; col++) {
+        const piece = this.board[row][col];
+        if (piece && piece.color === color) {
+          const moves = this.getValidMoves({ row, col });
+          if (moves.length > 0) return false;
+        }
+      }
+    }
+    return true;
+  }
+
   getCurrentPlayer(): PieceColor {
     return this.currentPlayer;
+  }
+
+  getGameStatus(): string {
+    return this.gameStatus;
   }
 
   getBoard(): (ChessPiece | null)[][] {
@@ -426,136 +566,53 @@ export class ChessEngine {
     return [...this.moveHistory];
   }
 
-  getGameStatus(): GameStatus {
-    const currentPlayerColor = this.currentPlayer;
-    const inCheck = this.isInCheck(currentPlayerColor);
-    
-    // Get all possible moves for current player
-    let hasValidMoves = false;
-    
-    for (let row = 0; row < 8; row++) {
-      for (let col = 0; col < 8; col++) {
-        const piece = this.board[row][col];
-        if (piece && piece.color === currentPlayerColor) {
-          const moves = this.getValidMoves({ row, col });
-          if (moves.length > 0) {
-            hasValidMoves = true;
-            break;
-          }
-        }
-      }
-      if (hasValidMoves) break;
-    }
-    
-    if (!hasValidMoves) {
-      return inCheck ? 'checkmate' : 'stalemate';
-    }
-    
-    if (inCheck) {
-      return 'check';
-    }
-    
-    // Check for draw conditions (simplified)
-    if (this.moveHistory.length > 100) {
-      return 'draw';
-    }
-    
-    return 'active';
+  getLastMove(): ChessMove | null {
+    return this.moveHistory.length > 0 ? this.moveHistory[this.moveHistory.length - 1] : null;
   }
 
-  isGameOver(): boolean {
-    const status = this.getGameStatus();
-    return status === 'checkmate' || status === 'stalemate' || status === 'draw';
-  }
-
-  getWinner(): PieceColor | null {
-    const status = this.getGameStatus();
-    if (status === 'checkmate') {
-      return this.currentPlayer === 'white' ? 'black' : 'white';
-    }
-    return null;
-  }
-
-  // Method to load game state from FEN or move history
-  loadFromMoveHistory(moves: ChessMove[]): void {
-    this.initializeBoard();
-    
-    for (const move of moves) {
-      this.makeMove(move.from, move.to);
-    }
-  }
-
-  // Method to get current position in FEN format
+  // Convert game state to FEN notation
   toFEN(): string {
     let fen = '';
     
+    // Board position
     for (let row = 0; row < 8; row++) {
-      let emptyCount = 0;
-      
+      let emptySquares = 0;
       for (let col = 0; col < 8; col++) {
         const piece = this.board[row][col];
-        
-        if (!piece) {
-          emptyCount++;
-        } else {
-          if (emptyCount > 0) {
-            fen += emptyCount;
-            emptyCount = 0;
+        if (piece) {
+          if (emptySquares > 0) {
+            fen += emptySquares.toString();
+            emptySquares = 0;
           }
-          
-          const symbol = this.pieceToFEN(piece);
-          fen += symbol;
+          const symbol = piece.type.charAt(0);
+          fen += piece.color === 'white' ? symbol.toUpperCase() : symbol.toLowerCase();
+        } else {
+          emptySquares++;
         }
       }
-      
-      if (emptyCount > 0) {
-        fen += emptyCount;
+      if (emptySquares > 0) {
+        fen += emptySquares.toString();
       }
-      
-      if (row < 7) {
-        fen += '/';
-      }
+      if (row < 7) fen += '/';
     }
     
-    fen += this.currentPlayer === 'white' ? ' w' : ' b';
+    // Active color
+    fen += ` ${this.currentPlayer.charAt(0)}`;
     
-    // Castling availability
+    // Castling rights
     let castling = '';
-    if (!this.hasKingMoved.white) {
-      if (!this.hasRookMoved.white.kingside) castling += 'K';
-      if (!this.hasRookMoved.white.queenside) castling += 'Q';
-    }
-    if (!this.hasKingMoved.black) {
-      if (!this.hasRookMoved.black.kingside) castling += 'k';
-      if (!this.hasRookMoved.black.queenside) castling += 'q';
-    }
-    if (castling === '') castling = '-';
+    if (this.castlingRights.white.kingside) castling += 'K';
+    if (this.castlingRights.white.queenside) castling += 'Q';
+    if (this.castlingRights.black.kingside) castling += 'k';
+    if (this.castlingRights.black.queenside) castling += 'q';
+    fen += ` ${castling || '-'}`;
     
-    fen += ` ${castling}`;
-    fen += ' - 0 ' + Math.floor(this.moveHistory.length / 2 + 1);
+    // En passant target
+    fen += ` ${this.enPassantTarget ? this.positionToAlgebraic(this.enPassantTarget) : '-'}`;
+    
+    // Halfmove clock and fullmove number
+    fen += ` ${this.halfmoveClock} ${this.fullmoveNumber}`;
     
     return fen;
-  }
-
-  private pieceToFEN(piece: ChessPiece): string {
-    const symbols = {
-      white: { king: 'K', queen: 'Q', rook: 'R', bishop: 'B', knight: 'N', pawn: 'P' },
-      black: { king: 'k', queen: 'q', rook: 'r', bishop: 'b', knight: 'n', pawn: 'p' }
-    };
-    return symbols[piece.color][piece.type];
-  }
-
-  // Clone method for AI analysis
-  clone(): ChessEngine {
-    const cloned = new ChessEngine();
-    cloned.board = this.board.map(row => [...row]);
-    cloned.currentPlayer = this.currentPlayer;
-    cloned.moveHistory = [...this.moveHistory];
-    cloned.kingPositions = { ...this.kingPositions };
-    cloned.hasCastled = { ...this.hasCastled };
-    cloned.hasKingMoved = { ...this.hasKingMoved };
-    cloned.hasRookMoved = JSON.parse(JSON.stringify(this.hasRookMoved));
-    
-    return cloned;
   }
 }
