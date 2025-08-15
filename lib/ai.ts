@@ -1,14 +1,20 @@
+import { GoogleGenerativeAI } from '@google/generative-ai';
 import { ChessEngine, ChessPosition, ChessPiece, PieceColor } from './chess';
+
+// Initialize Gemini AI
+const genAI = new GoogleGenerativeAI(process.env.EXPO_PUBLIC_GEMINI_API_KEY || '');
 
 export interface AIAnalysis {
   bestMove: { from: ChessPosition; to: ChessPosition } | null;
   evaluation: number;
   depth: number;
-  principalVariation: string[];
+  explanation: string;
   suggestions: string[];
+  difficulty: 'easy' | 'medium' | 'hard';
 }
 
-export class ChessAI {
+export class GeminiChessAI {
+  private model;
   private pieceValues = {
     pawn: 1,
     knight: 3,
@@ -18,19 +24,102 @@ export class ChessAI {
     king: 100
   };
 
-  // Position tables for piece-square evaluation
-  private pawnTable = [
-    [0,  0,  0,  0,  0,  0,  0,  0],
-    [50, 50, 50, 50, 50, 50, 50, 50],
-    [10, 10, 20, 30, 30, 20, 10, 10],
-    [5,  5, 10, 25, 25, 10,  5,  5],
-    [0,  0,  0, 20, 20,  0,  0,  0],
-    [5, -5,-10,  0,  0,-10, -5,  5],
-    [5, 10, 10,-20,-20, 10, 10,  5],
-    [0,  0,  0,  0,  0,  0,  0,  0]
-  ];
+  constructor() {
+    this.model = genAI.getGenerativeModel({ model: 'gemini-1.5-flash' });
+  }
 
-  analyzePosition(engine: ChessEngine): AIAnalysis {
+  async analyzePosition(engine: ChessEngine, difficulty: 'easy' | 'medium' | 'hard' = 'medium'): Promise<AIAnalysis> {
+    try {
+      const board = engine.getBoard();
+      const currentPlayer = engine.getCurrentPlayer();
+      const boardFen = this.boardToFEN(board, currentPlayer);
+      const moveHistory = engine.getMoveHistory();
+      
+      // Get basic analysis first
+      const basicAnalysis = this.getBasicAnalysis(engine);
+      
+      // Use Gemini for strategic analysis
+      const prompt = this.createAnalysisPrompt(boardFen, moveHistory, difficulty);
+      const result = await this.model.generateContent(prompt);
+      const response = await result.response;
+      const geminiAnalysis = response.text();
+      
+      // Parse Gemini response and combine with basic analysis
+      const parsedAnalysis = this.parseGeminiResponse(geminiAnalysis);
+      
+      return {
+        bestMove: basicAnalysis.bestMove,
+        evaluation: basicAnalysis.evaluation,
+        depth: difficulty === 'easy' ? 2 : difficulty === 'medium' ? 3 : 4,
+        explanation: parsedAnalysis.explanation || "Analyzing position...",
+        suggestions: parsedAnalysis.suggestions || basicAnalysis.suggestions,
+        difficulty
+      };
+    } catch (error) {
+      console.error('Gemini AI error:', error);
+      // Fallback to basic analysis
+      return this.getBasicAnalysis(engine);
+    }
+  }
+
+  private createAnalysisPrompt(fen: string, moveHistory: any[], difficulty: string): string {
+    const difficultyPrompt = {
+      easy: "Provide simple, beginner-friendly analysis focusing on basic tactics.",
+      medium: "Provide intermediate analysis with tactical and positional considerations.",
+      hard: "Provide advanced analysis including deep strategic concepts and complex variations."
+    }[difficulty];
+
+    return `
+You are a chess master analyzing a position. Here's the current position in FEN notation: ${fen}
+
+Recent moves: ${moveHistory.slice(-6).map(move => `${move.piece.type} from ${this.positionToAlgebraic(move.from)} to ${this.positionToAlgebraic(move.to)}`).join(', ')}
+
+${difficultyPrompt}
+
+Please analyze this position and provide:
+1. A clear explanation of the current position (2-3 sentences)
+2. 3-4 strategic suggestions for the current player
+3. Key tactical threats or opportunities
+4. Overall position assessment (winning/equal/losing for current player)
+
+Format your response as JSON:
+{
+  "explanation": "Brief position analysis",
+  "suggestions": ["suggestion1", "suggestion2", "suggestion3"],
+  "threats": ["threat1", "threat2"],
+  "assessment": "winning/equal/losing"
+}
+`;
+  }
+
+  private parseGeminiResponse(response: string): { explanation?: string; suggestions?: string[] } {
+    try {
+      // Try to extract JSON from response
+      const jsonMatch = response.match(/\{[\s\S]*\}/);
+      if (jsonMatch) {
+        const parsed = JSON.parse(jsonMatch[0]);
+        return {
+          explanation: parsed.explanation,
+          suggestions: parsed.suggestions || []
+        };
+      }
+      
+      // If no JSON, parse manually
+      const lines = response.split('\n').filter(line => line.trim());
+      return {
+        explanation: lines[0] || "Position analyzed",
+        suggestions: lines.slice(1, 4).map(line => line.replace(/^[\d\-\*\.\s]+/, ''))
+      };
+    } catch (error) {
+      console.error('Error parsing Gemini response:', error);
+      return {
+        explanation: "Position requires careful analysis",
+        suggestions: ["Control the center", "Develop pieces", "Ensure king safety"]
+      };
+    }
+  }
+
+  private getBasicAnalysis(engine: ChessEngine): AIAnalysis {
     const bestMove = this.findBestMove(engine, 3);
     const evaluation = this.evaluatePosition(engine);
     
@@ -38,8 +127,14 @@ export class ChessAI {
       bestMove,
       evaluation,
       depth: 3,
-      principalVariation: [],
-      suggestions: this.generateSuggestions(engine, bestMove)
+      explanation: "Basic position analysis",
+      suggestions: [
+        "Control the center of the board",
+        "Develop your pieces early",
+        "Protect your king",
+        "Look for tactical opportunities"
+      ],
+      difficulty: 'medium'
     };
   }
 
@@ -48,11 +143,9 @@ export class ChessAI {
     let bestScore = -Infinity;
     const currentPlayer = engine.getCurrentPlayer();
 
-    // Get all possible moves for current player
     const allMoves = this.getAllPossibleMoves(engine, currentPlayer);
 
     for (const move of allMoves) {
-      // Create a copy of the engine to test moves
       const testEngine = this.copyEngine(engine);
       if (testEngine.makeMove(move.from, move.to)) {
         const score = this.minimax(testEngine, depth - 1, -Infinity, Infinity, false);
@@ -75,7 +168,6 @@ export class ChessAI {
     const allMoves = this.getAllPossibleMoves(engine, currentPlayer);
 
     if (allMoves.length === 0) {
-      // Check if it's checkmate or stalemate
       return maximizing ? -1000 : 1000;
     }
 
@@ -87,7 +179,7 @@ export class ChessAI {
           const evaluation = this.minimax(testEngine, depth - 1, alpha, beta, false);
           maxEval = Math.max(maxEval, evaluation);
           alpha = Math.max(alpha, evaluation);
-          if (beta <= alpha) break; // Alpha-beta pruning
+          if (beta <= alpha) break;
         }
       }
       return maxEval;
@@ -99,7 +191,7 @@ export class ChessAI {
           const evaluation = this.minimax(testEngine, depth - 1, alpha, beta, true);
           minEval = Math.min(minEval, evaluation);
           beta = Math.min(beta, evaluation);
-          if (beta <= alpha) break; // Alpha-beta pruning
+          if (beta <= alpha) break;
         }
       }
       return minEval;
@@ -131,9 +223,15 @@ export class ChessAI {
   }
 
   private getPositionValue(piece: ChessPiece, position: ChessPosition): number {
+    // Basic position evaluation
     if (piece.type === 'pawn') {
-      const row = piece.color === 'white' ? position.row : 7 - position.row;
-      return this.pawnTable[row][position.col] / 100;
+      const advancement = piece.color === 'white' ? (7 - position.row) : position.row;
+      return advancement * 0.1;
+    }
+    if (piece.type === 'knight' || piece.type === 'bishop') {
+      // Prefer center squares
+      const centerDistance = Math.abs(position.row - 3.5) + Math.abs(position.col - 3.5);
+      return (7 - centerDistance) * 0.1;
     }
     return 0;
   }
@@ -159,11 +257,9 @@ export class ChessAI {
   }
 
   private copyEngine(engine: ChessEngine): ChessEngine {
-    // Create a new engine with the same state
     const newEngine = new ChessEngine();
     const board = engine.getBoard();
     
-    // Copy the board state
     for (let row = 0; row < 8; row++) {
       for (let col = 0; col < 8; col++) {
         newEngine.setPiece({ row, col }, board[row][col]);
@@ -173,22 +269,49 @@ export class ChessAI {
     return newEngine;
   }
 
-  private generateSuggestions(engine: ChessEngine, bestMove: { from: ChessPosition; to: ChessPosition } | null): string[] {
-    const suggestions: string[] = [];
+  private boardToFEN(board: (ChessPiece | null)[][], currentPlayer: PieceColor): string {
+    let fen = '';
     
-    if (bestMove) {
-      const piece = engine.getPiece(bestMove.from);
-      if (piece) {
-        suggestions.push(`Consider moving ${piece.type} from ${this.positionToAlgebraic(bestMove.from)} to ${this.positionToAlgebraic(bestMove.to)}`);
+    for (let row = 0; row < 8; row++) {
+      let emptyCount = 0;
+      
+      for (let col = 0; col < 8; col++) {
+        const piece = board[row][col];
+        
+        if (!piece) {
+          emptyCount++;
+        } else {
+          if (emptyCount > 0) {
+            fen += emptyCount;
+            emptyCount = 0;
+          }
+          
+          const symbol = this.pieceToFEN(piece);
+          fen += symbol;
+        }
+      }
+      
+      if (emptyCount > 0) {
+        fen += emptyCount;
+      }
+      
+      if (row < 7) {
+        fen += '/';
       }
     }
+    
+    fen += currentPlayer === 'white' ? ' w' : ' b';
+    fen += ' KQkq - 0 1'; // Simplified castling and move counters
+    
+    return fen;
+  }
 
-    // Add general strategic suggestions
-    suggestions.push("Control the center of the board");
-    suggestions.push("Develop your pieces early");
-    suggestions.push("Protect your king");
-
-    return suggestions;
+  private pieceToFEN(piece: ChessPiece): string {
+    const symbols = {
+      white: { king: 'K', queen: 'Q', rook: 'R', bishop: 'B', knight: 'N', pawn: 'P' },
+      black: { king: 'k', queen: 'q', rook: 'r', bishop: 'b', knight: 'n', pawn: 'p' }
+    };
+    return symbols[piece.color][piece.type];
   }
 
   private positionToAlgebraic(position: ChessPosition): string {
@@ -196,12 +319,17 @@ export class ChessAI {
     return files[position.col] + (8 - position.row);
   }
 
-  getHint(engine: ChessEngine): string {
-    const analysis = this.analyzePosition(engine);
-    if (analysis.bestMove) {
-      const piece = engine.getPiece(analysis.bestMove.from);
-      return `Try moving ${piece?.type} from ${this.positionToAlgebraic(analysis.bestMove.from)} to ${this.positionToAlgebraic(analysis.bestMove.to)}`;
+  async getHint(engine: ChessEngine, difficulty: 'easy' | 'medium' | 'hard' = 'medium'): Promise<string> {
+    try {
+      const analysis = await this.analyzePosition(engine, difficulty);
+      if (analysis.bestMove) {
+        const piece = engine.getPiece(analysis.bestMove.from);
+        return `${analysis.explanation} Try moving ${piece?.type} from ${this.positionToAlgebraic(analysis.bestMove.from)} to ${this.positionToAlgebraic(analysis.bestMove.to)}.`;
+      }
+      return analysis.explanation;
+    } catch (error) {
+      console.error('Error getting hint:', error);
+      return "Analyze the board for tactical opportunities";
     }
-    return "Analyze the board for tactical opportunities";
   }
 }
